@@ -1,0 +1,278 @@
+name: build-apk
+on: [push, workflow_dispatch]
+permissions:
+  contents: write
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ghi code
+        run: |
+          cat > AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.juth.run" android:versionCode="1" android:versionName="1">
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK"/>
+            <uses-permission android:name="android.permission.WAKE_LOCK"/>
+            <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+            <queries><intent><action android:name="android.intent.action.TTS_SERVICE"/></intent></queries>
+            <application android:label="juth gonna lose weight" android:theme="@android:style/Theme.Material.NoActionBar">
+              <activity android:name=".MainActivity" android:exported="true">
+                <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
+              </activity>
+              <service android:name=".RunService" android:foregroundServiceType="mediaPlayback" android:exported="false"/>
+            </application>
+          </manifest>
+          EOF
+          cat > MainActivity.java <<'EOF'
+          package com.juth.run;
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.os.*;
+          import android.text.InputType;
+          import android.view.*;
+          import android.widget.*;
+
+          public class MainActivity extends Activity {
+              EditText runIn, walkIn, roundsIn;
+              CheckBox walkFirst;
+              LinearLayout box;
+              final Handler h = new Handler();
+
+              public void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  SharedPreferences p = getSharedPreferences("s", 0);
+                  box = new LinearLayout(this);
+                  box.setOrientation(LinearLayout.VERTICAL);
+                  box.setPadding(60, 60, 60, 60);
+                  box.setBackgroundColor(0xFF10202B);
+                  final TextView status = text("", 36);
+                  status.setGravity(Gravity.CENTER);
+                  runIn = field("Chạy bộ (phút, hoặc phút:giây)", p.getString("run", "5"));
+                  walkIn = field("Đi bộ (phút, hoặc phút:giây)", p.getString("walk", "5"));
+                  roundsIn = field("Số hiệp (1 hiệp = 1 chạy + 1 đi)", p.getString("rounds", "3"));
+                  roundsIn.setInputType(InputType.TYPE_CLASS_NUMBER);
+                  walkFirst = new CheckBox(this);
+                  walkFirst.setText("Đi bộ trước");
+                  walkFirst.setChecked(p.getBoolean("walkFirst", false));
+                  box.addView(walkFirst);
+                  button("Bắt đầu", 0xFFE8601C, v -> begin());
+                  button("Dừng", 0xFF44606F, v -> stopService(new Intent(this, RunService.class)));
+                  ScrollView s = new ScrollView(this);
+                  s.setFillViewport(true);
+                  s.addView(box);
+                  setContentView(s);
+                  if (Build.VERSION.SDK_INT >= 33)
+                      requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 1);
+                  h.post(new Runnable() {
+                      public void run() {
+                          status.setText(RunService.status);
+                          h.postDelayed(this, 300);
+                      }
+                  });
+              }
+
+              TextView text(String t, int size) {
+                  TextView v = new TextView(this);
+                  v.setText(t);
+                  v.setTextSize(size);
+                  v.setPadding(0, 24, 0, 8);
+                  box.addView(v);
+                  return v;
+              }
+
+              EditText field(String label, String value) {
+                  text(label, 16);
+                  EditText e = new EditText(this);
+                  e.setText(value);
+                  e.setTextSize(28);
+                  e.setInputType(InputType.TYPE_CLASS_DATETIME | InputType.TYPE_DATETIME_VARIATION_TIME);
+                  box.addView(e);
+                  return e;
+              }
+
+              void button(String t, int color, View.OnClickListener l) {
+                  Button b = new Button(this);
+                  b.setText(t);
+                  b.setTextSize(22);
+                  b.setBackgroundColor(color);
+                  b.setOnClickListener(l);
+                  LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+                  lp.topMargin = 36;
+                  box.addView(b, lp);
+              }
+
+              static String value(EditText e) { return e.getText().toString().trim(); }
+
+              static int seconds(EditText e) {
+                  String[] a = value(e).split(":");
+                  return Integer.parseInt(a[0]) * 60 + (a.length > 1 ? Integer.parseInt(a[1]) : 0);
+              }
+
+              void begin() {
+                  try {
+                      int r = seconds(runIn), w = seconds(walkIn), n = Integer.parseInt(value(roundsIn));
+                      if (r <= 0 || w <= 0 || n <= 0) throw new NumberFormatException();
+                      getSharedPreferences("s", 0).edit().putString("run", value(runIn)).putString("walk", value(walkIn))
+                          .putString("rounds", value(roundsIn)).putBoolean("walkFirst", walkFirst.isChecked()).apply();
+                      startForegroundService(new Intent(this, RunService.class).putExtra("run", r).putExtra("walk", w)
+                          .putExtra("rounds", n).putExtra("walkFirst", walkFirst.isChecked()));
+                  } catch (NumberFormatException e) {
+                      Toast.makeText(this, "Kiểm tra lại số đã nhập", Toast.LENGTH_SHORT).show();
+                  }
+              }
+          }
+          EOF
+          cat > RunService.java <<'EOF'
+          package com.juth.run;
+          import android.app.*;
+          import android.content.Intent;
+          import android.media.*;
+          import android.os.*;
+          import android.speech.tts.TextToSpeech;
+          import java.util.Locale;
+
+          public class RunService extends Service {
+              static String status = "Sẵn sàng";
+              final Handler h = new Handler();
+              PowerManager.WakeLock lock;
+              ToneGenerator tone;
+              TextToSpeech tts;
+              AudioManager audio;
+              AudioFocusRequest focus;
+              boolean voice, walkFirst;
+              int runSec, walkSec, total, index;
+              long end, last;
+
+              public IBinder onBind(Intent i) { return null; }
+
+              public void onCreate() {
+                  super.onCreate();
+                  audio = (AudioManager) getSystemService(AUDIO_SERVICE);
+                  final AudioAttributes aa = new AudioAttributes.Builder()
+                      .setUsage(AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE)
+                      .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build();
+                  focus = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+                      .setAudioAttributes(aa).build();
+                  tone = new ToneGenerator(AudioManager.STREAM_MUSIC, 100);
+                  tts = new TextToSpeech(this, s -> {
+                      if (s == TextToSpeech.SUCCESS) {
+                          voice = tts.setLanguage(new Locale("vi", "VN")) >= TextToSpeech.LANG_AVAILABLE;
+                          tts.setAudioAttributes(aa);
+                      }
+                  });
+                  lock = ((PowerManager) getSystemService(POWER_SERVICE))
+                      .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "juth:run");
+                  lock.setReferenceCounted(false);
+                  getSystemService(NotificationManager.class).createNotificationChannel(
+                      new NotificationChannel("run", "Buổi tập", NotificationManager.IMPORTANCE_LOW));
+              }
+
+              Notification note() {
+                  PendingIntent open = PendingIntent.getActivity(this, 0,
+                      new Intent(this, MainActivity.class), PendingIntent.FLAG_IMMUTABLE);
+                  return new Notification.Builder(this, "run").setSmallIcon(android.R.drawable.ic_media_play)
+                      .setContentTitle(status).setContentIntent(open).setOnlyAlertOnce(true).build();
+              }
+
+              public int onStartCommand(Intent i, int flags, int id) {
+                  h.removeCallbacksAndMessages(null);
+                  runSec = i.getIntExtra("run", 300);
+                  walkSec = i.getIntExtra("walk", 300);
+                  total = i.getIntExtra("rounds", 1) * 2;
+                  walkFirst = i.getBooleanExtra("walkFirst", false);
+                  index = 0;
+                  last = -1;
+                  end = SystemClock.elapsedRealtime() + length(0) * 1000L;
+                  lock.acquire();
+                  status = "Bắt đầu";
+                  startForeground(1, note());
+                  h.postDelayed(this::announce, 1500);
+                  h.post(tick);
+                  return START_NOT_STICKY;
+              }
+
+              boolean isRun(int n) { return (n % 2 == 0) != walkFirst; }
+              int length(int n) { return isRun(n) ? runSec : walkSec; }
+
+              final Runnable tick = new Runnable() {
+                  public void run() {
+                      long now = SystemClock.elapsedRealtime();
+                      if (now >= end) {
+                          if (++index >= total) { done(); return; }
+                          end += length(index) * 1000L;
+                          announce();
+                      }
+                      long left = (end - now + 999) / 1000;
+                      if (left != last) {
+                          last = left;
+                          if ((left == 30 || left == 10) && length(index) > left) {
+                              String next = index == total - 1 ? "kết thúc" : isRun(index + 1) ? "chạy bộ" : "đi bộ";
+                              beep(ToneGenerator.TONE_PROP_BEEP2, 500);
+                              say("Còn " + left + " giây nữa đến " + next);
+                          } else if (left <= 5) {
+                              beep(ToneGenerator.TONE_PROP_BEEP, 200);
+                          }
+                          status = (isRun(index) ? "Chạy bộ " : "Đi bộ ") + left / 60 + ":" + String.format("%02d", left % 60);
+                          getSystemService(NotificationManager.class).notify(1, note());
+                      }
+                      h.postDelayed(this, 200);
+                  }
+              };
+
+              final Runnable release = () -> audio.abandonAudioFocusRequest(focus);
+
+              void beep(int type, int ms) {
+                  h.removeCallbacks(release);
+                  audio.requestAudioFocus(focus);
+                  tone.startTone(type, ms);
+                  h.postDelayed(release, 4000);
+              }
+
+              void say(String text) {
+                  h.postDelayed(() -> { if (voice) tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, "c"); }, 1200);
+              }
+
+              void announce() {
+                  if (isRun(index)) {
+                      for (int k = 0; k < 3; k++) h.postDelayed(() -> beep(ToneGenerator.TONE_DTMF_D, 200), k * 300);
+                      say("Bắt đầu chạy bộ");
+                  } else {
+                      beep(ToneGenerator.TONE_DTMF_1, 1000);
+                      say("Bắt đầu đi bộ");
+                  }
+              }
+
+              void done() {
+                  status = "Hoàn thành";
+                  beep(ToneGenerator.TONE_DTMF_A, 1000);
+                  say("Hoàn thành buổi tập");
+                  h.postDelayed(this::stopSelf, 6000);
+              }
+
+              public void onDestroy() {
+                  h.removeCallbacksAndMessages(null);
+                  audio.abandonAudioFocusRequest(focus);
+                  tone.release();
+                  tts.shutdown();
+                  lock.release();
+                  if (!status.equals("Hoàn thành")) status = "Sẵn sàng";
+              }
+          }
+          EOF
+      - name: Build APK
+        run: |
+          BT=$(ls -d $ANDROID_HOME/build-tools/* | sort -V | tail -1)
+          JAR=$(ls -d $ANDROID_HOME/platforms/android-*/android.jar | sort -V | tail -1)
+          $BT/aapt2 link -o base.apk -I $JAR --manifest AndroidManifest.xml --min-sdk-version 26 --target-sdk-version 34
+          mkdir classes
+          javac -encoding utf-8 -source 8 -target 8 -classpath $JAR -d classes *.java
+          $BT/d8 --min-api 26 --lib $JAR --output . classes/com/juth/run/*.class
+          zip -j base.apk classes.dex
+          $BT/zipalign -f 4 base.apk aligned.apk
+          keytool -genkeypair -keystore k.jks -storepass 123456 -keypass 123456 -alias a -keyalg RSA -validity 10000 -dname CN=juth
+          $BT/apksigner sign --ks k.jks --ks-pass pass:123456 --out juth.apk aligned.apk
+      - name: Đăng file APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "v$GITHUB_RUN_NUMBER" juth.apk --repo "$GITHUB_REPOSITORY" --title "v$GITHUB_RUN_NUMBER"
